@@ -1,0 +1,90 @@
+---
+title: "Untitled"
+output: html_document
+date: "2026-01-31"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(dagitty)
+library(ggdag)
+
+```
+
+## Aims
+
+We want to estimate the impact of 2 interventions on physical health of officers. 
+
+This will require isolating the effect of interest by adjusting the model for the set of covariate that shuts down backdoor paths and doesn't activate backdoor paths. DAGs assist in laying down our assumptions, then making the logical implications of our assumptions on confounding clear. 
+
+McElreath advises building DAGs in stages. First, lay out the observed variables. Then, connect the causes of interest. Next, connect competing causes to the outcome. Then, connect relationships among causes. Finally, add in potential unfortunate relationships between causes, including unmeasured variables. 
+
+Assume Y is the physical health of officers. X is the intervention. What third variables might interact with this relationship?
+
+- Outcome (Y): Physical health of officers, operationalized as..
+- Intervention (X): 
+- Age (A): People may be more likely to join the police at a certain age in their life. Since the policies were put in place in 2020 and 2025, people joining after then will be subject to the new requirements. That means age influences their likelihood of being in the new regime. Age might also influence physical health indicators.
+- Year Joined/Tenure (Y): Similar to age, people who have been on the job longer are more likely to have started before the new requirements. Also, being on the job means longer lifetime exposure to job stress, culture, and other factors, affecting physical health in multiple ways. 
+- Occupation (O): Certain occupations within a law enforcement agency (i.e., jailors) may not be sworn officers (i.e., police) but nevertheless participant in agency physical fitness programs such as the one that produced this data. Jailors may also have other characteristics (of their occupation, or demographics than influence their selection into that occupation) that affect their physical health.
+
+
+- Rank (R): Different ranks may have different risk and protective factors due to having differences in remuneration and job demands.  
+- Division (D): Different units or divisions of an agency may have different psychosocial risks and protective factors. 
+- Race/Ethnicity (E): 
+- Gender (G): 
+
+
+
+
+```{r}
+dag_1 <- 
+  dagify(
+    H ~ X + A + O + Y,
+    X ~ Y + O,
+    Y ~ A,
+    exposure = 'X', 
+    outcome = 'H'
+)
+coordinates(dag_1) <- 
+  list(
+    x = c(X = 0, Y =  0, H = 1, A = .3, O = .7),
+    y = c(X = 0, Y = .1, H = 0, A = .2, O = .2)
+)
+
+ggdag(dag_1) + theme_dag_blank()
+
+
+```
+
+
+
+# Parametric Assumptions
+
+$$
+\begin{align}
+& Y \sim \text{Normal}(\mu,\sigma) \\
+& \mu ~ 
+\end{align}
+$$
+
+
+# Simulation
+
+```{r}
+n <- 100
+tibble(id = c(1:n)) %>% 
+  rowwise() %>% 
+  # Gender, Age, and Tenure as a function of Age
+  mutate(
+    gender_male = rbinom(1, 1, .8),
+    age = sample(c(20:50), size = 1),
+    tenure = sample(x = c(1:(age - 20)), 1)) %>% 
+  # Rank as a function of Tenure
+  mutate(rank = rbinom(1, 1, prob = tenure / (max(.$tenure) + 5)))
+
+```
+
+
+
+
