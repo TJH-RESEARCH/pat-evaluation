@@ -1,0 +1,1517 @@
+---
+title: "PAT Evaluation Project Notebook"
+output: html_document
+date: "2026-03-06"
+---
+
+
+## Configuration
+
+```{r knitr-options, include=FALSE}
+knitr::opts_chunk$set(cache = TRUE)
+```
+
+
+### Load Packages
+```{r packages, message=FALSE}
+library(brms)      # Bayesian modeling
+library(tidybayes) # For post-processing
+library(cmdstanr)  # MCMC sampling
+library(lavaan)    # Internal consistency
+library(dagitty)   # Specifying & Analyzing DAGs
+library(ggdag)     # Drawing DAGs
+library(ggtext)    # Fonts for graphs 
+library(showtext)  # To display fonts 
+library(posterior) # Extract posterior draws
+library(here)      # For relative paths
+library(MASS)      # For multivariate normals
+library(haven)     # working with SPSS files
+library(tidyverse, quietly = TRUE) # Data wrangling
+library(conflicted) # to resolve conflicted functions
+
+# Resolve conflicts:
+conflicts_prefer(
+  dplyr::select,
+  dplyr::filter,
+  dplyr::lag,
+  posterior::match,
+  posterior::mad,
+  posterior::sd,
+  posterior::var,
+  brms::ar,
+  brms::rstudent_t,
+  brms::dstudent_t,
+  brms::pstudent_t,
+  brms::qstudent_t)
+
+```
+
+
+### Import Data
+
+Read the data using a script stored in `R/`.
+
+```{r import}
+source(here::here("R/import.R"))
+```
+
+
+Calculate a cohort variable.
+
+```{r}
+data <-
+  data %>% 
+  mutate(
+    start_year = 2023 + TestDate - YOS,
+    cohort_pat = ifelse(start_year >= 2021, 1, 0))
+
+```
+
+
+### MCMC Sampling Options
+```{r mcmc}
+options(mc.cores = parallel::detectCores()) 
+options(brms.backend = "cmdstanr")
+```
+
+
+### Theme Settings
+```{r theme}
+font_add_google("Karla", family = "karla")
+font_add_google("Cardo", family = "cardo")
+showtext_auto()
+colors_johnson <- MetBrewer::MetPalettes$Johnson[[1]]
+c("#a00e00", "#d04e00", "#f6c200", "#0086a8", "#132b69")
+
+
+theme_density <-
+  theme(
+    # Remove the legend
+    legend.position = 'none',
+    
+    # Panel customization
+    panel.background = element_rect(fill = "white", color = "white"),
+    panel.grid.major.x = element_line(color = "#e9e9e9", linewidth = .3),
+    panel.grid.minor.x = element_line(color = "#e9e9e9", linewidth = .1),
+    panel.grid.major.y = element_blank(),
+    
+    # Axis customization
+    #axis.line = element_line(color = "#3e3e3e"),
+    axis.line.y.left = element_blank(),
+    axis.title = element_markdown(size = 10, face = "bold"),
+    axis.title.y = element_markdown(margin = margin(r = 20)),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    
+    # Title customization
+    plot.title = element_markdown(size = 14, face = "bold"),
+    plot.subtitle = element_markdown(size = 12, color = "#3e3e3e"),
+    plot.caption = element_markdown(hjust = 0, color = "#7e7e7e"),
+    
+    # Strip customization
+    strip.background = element_rect(fill = "white"), 
+    strip.text = element_text(face = "bold")
+  )
+
+```
+
+## Scientific Model
+
+
+We want to estimate the impact of a Physical Agility Test (PAT) on the fitness levels of police officers. The PAT was put into effect in 2021 at the Georgia police officers training academy. Before that date, there was no requirement to pass a physical ability test. After that date, all new candidates were required to pass the test in order to graduate.
+
+We have data of a single department from 2024 and 2025. All of these personnel who started their careers after the PAT was mandated will have passed the PAT, while everyone who started their career before the PAT was mandated did not even take it. Are able to compare the fitness level of these two cohort.
+
+We made assumptions and encoded them in a directed acyclic graph in order to clarify if the effect of the PAT on fitness was identifiable.
+
+We assumed it’s possible there is a direct effect, if the implementation of the PAT made individuals train harder. We also assumed that the PAT served as a screening function. On one hand, the PAT only allows entry into the profession for people who pass the test (Pass). But the PAT may also may have inhibited people from deciding to take the test in the first place (Enroll). We assumed whether or not someone decided to take the test and whether they pass the test would be influenced by their physical fitness level at career entry (Fit_u), an unobserved variable.
+
+We assumed fitness level at career entry to be influenced by gender, race, and how much someone valued fitness. Each of these variables affect someone’s present-day, fitness, the observed variable in our data set.
+
+We assume that age affects current levels of fitness, and that age would also affect their career start date (Start), which in turn affects whether or not they took the PAT. Age also affects tenure, which affects rank, which affects division, as well as current fitness. Division also affects current fitness directly.
+
+These assumptions are encoded in the following DAG:
+
+```{r dag-1}
+
+dag_causal <- 
+  dagify(
+    Fit_o ~ PAT + Age + Tenure + Division + Race + Gender + Value + Rank + Fit_u,
+    Fit_u ~ Age + Race + Gender + Value,
+    PAT ~ Start + Enroll,
+    Enroll ~ Fit_u,
+    Start ~ Age,
+    Pass ~ Fit_u + PAT,
+    Tenure ~ Age,
+    Division ~ Rank + Value,
+    Rank ~ Tenure
+  )
+
+plot_dag_causal <- dag_causal %>% ggdag() + theme_dag()
+
+# Save a graph to file
+ggsave(plot = plot_dag_causal, here::here('output/dag-causal.jpg'), height = 4, width = 6)
+
+# Print a graph to console/markdown
+plot_dag_causal
+  
+```
+```{r dag-adjust}
+adjustmentSets(dag_causal, exposure = 'PAT', outcome = 'Fit_o', effect = "total")
+```
+
+
+This DAG suggests that we have to close the backdoor path by conditioning on unobserved fitness at career entry or on enrollment, which is also unobserved. 
+
+```{r dag-latent}
+# Tell the DAG what is not measured
+dag_causal <- setVariableStatus(dag_causal, "latent", c("Enroll", "Fit_u", "Value"))
+```
+
+```{r dag-adjust-latent}
+adjustmentSets(dag_causal, exposure = 'PAT', outcome = 'Fit_o', effect = "total")
+```
+
+
+Given our inability to do this, we have decided simply to compare the cohorts. We created a second DAG, indicating the effect of cohort on physical fitness. We decided to adjust the difference between cohort’s physical fitness by age, gender, race, rank, and division. This set of assumptions is depicted in this second DAG:
+
+```{r dag-assoc}
+dag_assoc <- 
+  dagify(
+    Fit_o ~ Cohort + Age + Tenure + Division + Race + Gender + Rank,
+    Cohort ~ Age + Tenure + Division + Race + Gender + Rank,
+    Tenure ~ Age,
+    Division ~ Rank,
+    Rank ~ Tenure
+  )
+
+plot_dag_assoc <- dag_assoc %>% ggdag() + theme_dag()
+
+# Save a graph to file
+ggsave(plot = plot_dag_assoc, here::here('output/dag-assoc.jpg'), height = 4, width = 6)
+
+# Print simple graph to console/markdown
+plot_dag_assoc
+```
+
+```{r dag-adjust-associ}
+adjustmentSets(dag_assoc, exposure = 'Cohort', outcome = 'Fit_o', effect = "total")
+```
+
+Fitness is operationalized by several measures:
+- Four-minute row distance (in meters)
+- Standing long jump distance
+- mIAT: Modified Illinois Agility Test (mIAT)
+- Number of push-ups, which is a problematic measure for research, given inconsistencies in form.
+
+Therefore, we have the following hypotheses.:
+
+- H1: The cohort who had to take the PAT will have a higher average row distance than the cohort who did not, adjusting for differences
+in Age, Division, Gender, Race, Rank, and tenure.
+- H2: The cohort who had to take the PAT will have a higher average long-jump distance than the cohort who did not, adjusting for differences in Age, Division, Gender, Race, Rank, and tenure.
+- H3: The cohort who had to take the PAT will have a faster average mIAT time than the cohort who did not, adjusting for differences in Age, Division, Gender, Race, Rank, and tenure.
+
+
+### Estimands
+
+- E1. Adjusted difference in row distance
+- E2. Adjusted difference in long-jump distance
+- E3. Adjusted difference in mIAT time
+
+## Sample Size
+
+We have 634 observations.
+
+```{r}
+data %>% nrow()
+```
+
+But some of these are repeat observations over the course of two years.
+
+```{r}
+data %>% count(TestDate)
+```
+
+
+## Examine Variables
+
+### Explanatory Variable: Cohort
+
+```{r}
+data %>% filter(!is.na(TestDate)) %>% ggplot(aes(Row_m)) + geom_histogram() + facet_grid(~TestDate)
+```
+
+### Outcome 1: Row Distance
+
+While distance is constrained to a positive number, these data appear approximately normal. An identity link (e.g., Gaussian regression) seems fine at this stage. We will see how well the model fits.
+
+
+```{r}
+data %>% filter(!is.na(TestDate)) %>% ggplot(aes(Row_m)) + geom_histogram() + facet_grid(~TestDate)
+```
+
+### Outcome 2: Long Jump Distance (cm)
+
+Same here.
+
+```{r}
+data %>% filter(!is.na(TestDate)) %>% ggplot(aes(SLJ_cm)) + geom_histogram() + facet_grid(~TestDate)
+```
+
+### Outcome 3: mIAT
+
+The Gaussian distribution is harder to justify for the legnth of time outcome.On one hand, this is positive constained and right-tailed.
+
+```{r}
+data %>% filter(!is.na(TestDate)) %>% ggplot(aes(mIAT_s)) + geom_histogram() + facet_grid(~TestDate)
+```
+
+Maybe the log will appear normal:
+
+```{r}
+data %>% filter(!is.na(TestDate)) %>% mutate(mIAT_s = log(mIAT_s)) %>% ggplot(aes(mIAT_s)) + geom_histogram() + facet_grid(~TestDate)
+```
+
+No, that basically looks the same. 
+
+
+
+A final consideration is that we have a triple-headed outcome: row distance, long-jump distance, and mIAT time. Different fitness measures they tend to hang together within indidivuals.
+
+Given these individual traits, a person might tend to score better on each fitness test relative to what the explanatory variable and covariates would predict. So we need to model these 3 outcomes together, all predicted by the same variables, but also allowed for the part that isn't predicted by these variable (i.e., "error") to co-vary apart from the explanatory variables. 
+
+```{r}
+data %>% filter(!is.na(TestDate)) %>% ggplot(aes(Row_m, SLJ_cm, color = mIAT_s)) + geom_point() + facet_grid(~TestDate) + theme(legend.position = 'bottom')
+
+```
+
+## Statistical Model
+
+This is a classic multivariate setup (e.g., MANOVA) that models multiple outcomes. Let's fit a multivariate Bayesian regression with correlated residuals across fitness measures. This will account for shared variance among the outcomes, modelling each outcome with a consistent set of explanatory variables.
+
+We also have repeat observations. We should fit random intercepts for each individual, making this a mixed model. Otherwise, we would have to throw away data.
+
+### Likelihood
+
+Two of the variables can be approximately easily with a normal distribution. mIAT time is not as easy to justify. If we log-transform it, then all three can be modeled as normal. 
+
+This means the likelihood of the joint outcome $y_i$ is modeled as a multivariate normal distribution with parameters $\mu$ and $\Sigma$.
+ 
+$$
+ \begin{align}
+ & y_i \sim MVNormal(\mu_i, \Sigma) \\
+ \end{align}
+$$
+ 
+ $\mu_i$ is modeled as a vector of comprised of the factor of a global intercept ($\alpha$), predictor variables, a random intercept for each individual ($\delta_i$), and a covariate representing year of observation to account for any systemic differences between measurement years ($T_i$). These are weighted by their respective regression coefficients for each outcome: mIAT ($\beta_a$), long jump ($\beta_j$), and row ($\beta_r$).
+ 
+$$
+\mu_i =
+  \begin{pmatrix}
+    \alpha + x_i^{\top} \beta_a + \delta_i + T_i  \beta_t^{(m)}\\
+    \alpha + x_i^{\top} \beta_j + \delta_i + T_i  \beta_t^{(j)} \\
+    \alpha + x_i^{\top} \beta_r  + \delta_i + T_i  \beta_t^{(r)}
+  \end{pmatrix}
+$$
+
+$\Sigma$ is a residual covariance matrix between the three outcomes. 
+
+$$
+\Sigma =
+  \begin{pmatrix}
+    \sigma_a^2 & \rho_{mj}\sigma_a\sigma_j & \rho_{mr}\sigma_a\sigma_r \\
+    \rho_{mj}\sigma_a\sigma_j & \sigma_j^2 & \rho_{jr}\sigma_j\sigma_r \\
+    \rho_{mr}\sigma_a\sigma_r & \rho_{jr}\sigma_j\sigma_r & \sigma_r^2
+  \end{pmatrix}
+$$
+
+Where $\rho_{mj}, \rho_{jr}, \rho_{mr}$ are the correlated residuals between outcomes -- the extent to which the variation in the outcomes not explained by the IVs is shared among the DVs -- and $\sigma_a, \sigma_j, \sigma_r$ the standard deviations of the residuals which are the unique, un-shared error of each outcome. 
+
+
+### Priors
+
+When determining priors, always consider the scale of the variables. 
+
+The predictor variable of interest (cohort) is binary 0-1. The 0 represents the cohort who did not take the PAT. The  covariates include both categorical (dummy-coded 0-1) and continuous variables.
+
+We will standardize the outcomes to make selecting priors easier. This also makes the coefficient standardized rather than unstandardized (e.g., $b$ to $beta$).
+
+We will also center the dummy-coded variables. This turns the intercept into the grand mean while the $/beta$ represents the difference between groups (-0.5 to 0.5). $\text{Normal}(0, 0.5)$ is reasonable for both. That means I think the predicted outcome of the reference group will be +-1SD of the mean in 95% of cases, and more likely within -+0.5 SD. 
+
+
+#### Standardize the variables
+
+We will standardize the outcomes, first log transforming mIAT seconds. 
+ 
+```{r standardize}
+data <-
+  data %>% 
+  mutate(mIAT_s_log = log(mIAT_s),
+         agility_z = as.numeric(scale(mIAT_s_log)),
+         jump_z = as.numeric(scale(SLJ_cm)),
+         row_z = as.numeric(scale(Row_m)),
+         age_z = as.numeric(scale(Age_yrs))
+         )
+
+# { Age, Division, Gender, Race, Rank, Tenure }
+
+```
+ 
+For the prior on the standard error $\sigma$, we need a positive real number, because standard errors are always positive. By standardizing the outcome variables, the variables have been scaled to have a SD = 1. So the prior should be something make make 1 and the values near it highly plausible. Say a half-student-t(3, 0, 1) or a half-Cauchy(0,1)
+
+For the prior on the residual covariance, I'll use the $\text{LJKcorr}(2)$ which is a standard choice for covariance matrices (McElreath, 2015) and is more skeptical of extreme correlations near 1 or -1 than it is correlations closer to 0.
+
+$$
+\begin{align}
+  & \beta \sim \text{Normal}(0, 0.5) \\
+  & \alpha \sim \text{Normal}(0, 0.5) \\ 
+  & \sigma \sim \text{half-Student-t}(3, 0, 1) \\ 
+  & \Sigma \sim \text{LJKcorr}(2)
+\end{align}
+$$
+
+
+
+## Simulation Model
+
+
+
+### Simulate some data
+```{r simulate-data}
+
+set.seed(30144)
+n <- 300
+
+# regression coefficients (one per outcome)
+beta_cohort_pat <- c(a = 0.5, j = 0.3, r = 0.2)
+
+# residual covariance
+Sigma <- matrix(
+  c(1.0, 0.6, 0.5,
+    0.6, 1.0, 0.4,
+    0.5, 0.4, 1.0),
+  nrow = 3
+)
+
+# correlated errors
+E <- MASS::mvrnorm(n, mu = c(0, 0, 0), Sigma = Sigma)
+
+# Data
+
+## First observation
+data_sim <- 
+  tibble(
+    id = c(1:n),
+    cohort_pat = rbinom(n, size = 1, prob = .5), 
+    year = 1
+) 
+
+data_sim <-
+## Repeat the observations for year 2
+  bind_rows(data_sim,
+            data_sim %>% mutate(year = 2)) %>% 
+
+## Add outcomes
+  mutate(
+    agility_z = beta_cohort_pat["a"] * cohort_pat + E[,1],
+    jump_z = beta_cohort_pat["j"] * cohort_pat + E[,2],
+    row_z = beta_cohort_pat["r"] * cohort_pat + E[,3]) %>% 
+
+## Add covariates...without coefficients, just to see models run
+  rowwise() %>% 
+  mutate(
+    age_z = rnorm(n = 1, mean = 0, sd = 1),
+    tenure_z = rnorm(n = 1, mean = 0, sd = 1),
+    race = sample(c('white', 'Black', 'other'), size = 1),
+    gender_female = rbinom(1, 1, prob = .5),
+    division = sample(c("patrol", "detective", "jail"), size = 1),
+    rank = sample(c("lower", "average", "higher"), size = 1)
+    ) %>% 
+  ungroup() %>% 
+  
+  # Dummy-code and center variables
+  mutate(race_black = ifelse(race == 'Black', 1, 0) - .5,
+         race_white = ifelse(race == 'white', 1, 0) - .5,
+         rank_higher = ifelse(rank == "higher", 1, 0) - .5,
+         rank_lower = ifelse(rank == "lower", 1, 0) - .5,
+         division_patrol = ifelse(division == "patrol", 1, 0) - .5,
+         division_jail = ifelse(division == "jail", 1, 0)- .5,
+         gender_female = gender_female - .5,
+         year_2 = year -1.5,
+         cohort_pat = cohort_pat - .5
+         )
+  
+  
+
+head(data_sim)
+
+```
+
+
+### Set Priors
+```{r set-priors}
+priors <- c(
+  # Residual correlation shrinkage
+  #prior(lkj(2), class = "rescor"),
+
+  # Agility
+  prior(normal(0, 0.5), class = "Intercept", resp = "agilityz"),
+  prior(normal(0, 0.5), class = "b", resp = "agilityz"),
+  prior(normal(0, 0.7), class = "sigma", resp = "agilityz"),
+
+  # Jump
+  prior(normal(0, 0.5), class = "Intercept", resp = "jumpz"),
+  prior(normal(0, 0.5), class = "b", resp = "jumpz"),
+  prior(normal(0, 0.7), class = "sigma", resp = "jumpz"),
+
+  # Row
+  prior(normal(0, 0.5), class = "Intercept", resp = "rowz"),
+  prior(normal(0, 0.5), class = "b", resp = "rowz"),
+  prior(normal(0, 0.7), class = "sigma", resp = "rowz")
+)
+
+```
+
+
+
+
+### Fit with brms 
+
+Fit the simulation data to the model using brms
+
+
+```{r brms-sim, message=FALSE, results=FALSE, warning=FALSE}
+fit_sim <- 
+  brm(
+    bf(agility_z ~ 1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | id)) + 
+    bf(jump_z ~  1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | id)) + 
+    bf(row_z ~  1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | id)) + 
+    set_rescor(TRUE),
+  prior = priors,
+  data = data_sim,
+  family = gaussian(),
+  chains = 2, cores = 2, warmup = 500, iter = 2000,
+  silent = 0
+)
+
+
+```
+
+```{r brms-print}
+fit_sim %>% tidy_draws() %>% summarise_draws() %>% head(n = 10)
+```
+
+
+Sampling took a really long time with set_rescor(TRUE). Looking into this, I think it is an issue of combining the hierarchical structure with the residual covariance structure. `brms` has a better way of dealing with this: `(1 | p | id)` models the random intercepts as having a multivariate distribution rather than the observations. This is closer to what I want, and will probably sample faster. 
+
+```{r brms-sim-2, message=FALSE, results=FALSE, warning=FALSE}
+priors <- 
+  c(
+    # Instead of a prior on the residual correlation, we need one on the correlation between random intercepts
+    prior(lkj(2), class = "cor", group = "id"),
+  
+    # Global intercepts
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "agilityz"),
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "jumpz"),
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "rowz"),
+    
+    # coefficients
+    prior(normal(0, 0.5), class = "b", resp = "agilityz"),
+    prior(normal(0, 0.5), class = "b", resp = "jumpz"),
+    prior(normal(0, 0.5), class = "b", resp = "rowz"),
+  
+    # random intercepts
+    prior(normal(0, 0.5), class = "sd", group = "id", resp = "agilityz"),
+    prior(normal(0, 0.5), class = "sd", group = "id", resp = "jumpz"),
+    prior(normal(0, 0.5), class = "sd", group = "id", resp = "rowz"),
+    
+    # standard deviation of the normal outcomes
+    prior(normal(0, 0.7), class = "sigma", resp = "agilityz"),
+    prior(normal(0, 0.7), class = "sigma", resp = "jumpz"),
+    prior(normal(0, 0.7), class = "sigma", resp = "rowz")
+)
+
+
+fit_sim <- 
+  brm(
+    bf(agility_z ~ 1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | p |id)) + 
+    bf(jump_z ~  1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | p |id)) + 
+    bf(row_z ~  1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | p | id)) + 
+    set_rescor(FALSE),
+  prior = priors,
+  data = data_sim,
+  family = gaussian(),
+  chains = 2, cores = 2, warmup = 500, iter = 2000,
+  silent = 0,
+  file = here("models/fit-sim")
+)
+
+
+```
+
+
+Check Sampling Diagnoses on the simulation fit. It's not good. This could be because the simulation doesn't have coefficients for the covariates, or because the data were simulated as if it were the residual covariance between outcomes instead of correlated random intercepts....
+
+```{r diagnostics-prior}
+ 
+ # Get the variables used in the model
+pars <- fit_sim %>% tidy_draws() %>% select(starts_with("b_")) %>% names()
+trace_rank_plot <-
+      bayesplot::mcmc_rank_overlay(fit_sim, pars = pars) +
+      scale_x_continuous(breaks = c(0, 16000)) +
+      scale_y_continuous(breaks = c(0, 250)) + 
+      labs(title = "MCMC Trace Rank"
+      ) +
+      theme(axis.text = element_text(size = 6))
+```
+
+
+
+
+### Simulate some data
+
+Let's sim data to match the new model structure with correlated random intercepts.
+
+```{r simulate-data}
+
+library(tidyverse)
+library(MASS)
+
+set.seed(30144)
+n <- 300
+
+# outcome-specific coefficients
+beta_cohort_pat      <- c(a = 0.5,  j = 0.3,  r = 0.2)
+beta_age_z           <- c(a = 0.10, j = 0.08, r = 0.06)
+beta_tenure_z        <- c(a = 0.05, j = 0.04, r = 0.03)
+beta_race_black      <- c(a = 0.15, j = 0.13, r = 0.12)
+beta_race_white      <- c(a = -0.15,j = -0.13,r = -0.12)
+beta_rank_higher     <- c(a = 0.05, j = 0.03, r = 0.02)
+beta_rank_lower      <- c(a = -0.05,j = -0.03,r = -0.02)
+beta_division_patrol <- c(a = 0.10, j = 0.10, r = 0.10)
+beta_division_jail   <- c(a = -0.10,j = -0.10,r = -0.10)
+beta_gender_female   <- c(a = 0.01, j = 0.03, r = 0.02)
+beta_year_2          <- c(a = 0.01, j = 0.01, r = 0.01)
+
+# person-level random intercept covariance
+Sigma_b <- matrix(
+  c(1.0, 0.6, 0.5,
+    0.6, 1.0, 0.4,
+    0.5, 0.4, 1.0),
+  nrow = 3, byrow = TRUE
+)
+
+# residual SDs, one per outcome
+sigma_eps <- c(a = 0.7, j = 0.7, r = 0.7)
+
+# simulate person-level data once
+persons <-
+  tibble(
+    id = 1:n,
+    cohort_pat = rbinom(n, 1, 0.5),
+    age_z = rnorm(n, 0, 1),
+    tenure_z = rnorm(n, 0, 1),
+    race = sample(c("white", "Black", "other"), size = n, replace = TRUE),
+    gender_female = rbinom(n, 1, 0.5),
+    division = sample(c("patrol", "detective", "jail"), size = n, replace = TRUE),
+    rank = sample(c("lower", "average", "higher"), size = n, replace = TRUE)
+  ) %>%
+  bind_cols(
+    as_tibble(MASS::mvrnorm(n, mu = c(0, 0, 0), Sigma = Sigma_b)) %>%
+      set_names(c("b_agility", "b_jump", "b_row"))
+  )
+
+# duplicate to long person-year format
+data_sim <-
+  persons %>%
+  tidyr::crossing(year = c(1, 2)) %>%
+  mutate(
+    race_black = if_else(race == "Black", 1, 0) - 0.5,
+    race_white = if_else(race == "white", 1, 0) - 0.5,
+    rank_higher = if_else(rank == "higher", 1, 0) - 0.5,
+    rank_lower = if_else(rank == "lower", 1, 0) - 0.5,
+    division_patrol = if_else(division == "patrol", 1, 0) - 0.5,
+    division_jail = if_else(division == "jail", 1, 0) - 0.5,
+    gender_female = gender_female - 0.5,
+    year_2 = if_else(year == 2, 1, 0) - 0.5,
+    cohort_pat = cohort_pat - 0.5
+  ) %>%
+  mutate(
+    agility_z =
+      beta_cohort_pat["a"] * cohort_pat +
+      beta_age_z["a"] * age_z +
+      beta_tenure_z["a"] * tenure_z +
+      beta_race_black["a"] * race_black +
+      beta_race_white["a"] * race_white +
+      beta_rank_higher["a"] * rank_higher +
+      beta_rank_lower["a"] * rank_lower +
+      beta_division_patrol["a"] * division_patrol +
+      beta_division_jail["a"] * division_jail +
+      beta_gender_female["a"] * gender_female +
+      beta_year_2["a"] * year_2 +
+      b_agility +
+      rnorm(n(), 0, sigma_eps["a"]),
+
+    jump_z =
+      beta_cohort_pat["j"] * cohort_pat +
+      beta_age_z["j"] * age_z +
+      beta_tenure_z["j"] * tenure_z +
+      beta_race_black["j"] * race_black +
+      beta_race_white["j"] * race_white +
+      beta_rank_higher["j"] * rank_higher +
+      beta_rank_lower["j"] * rank_lower +
+      beta_division_patrol["j"] * division_patrol +
+      beta_division_jail["j"] * division_jail +
+      beta_gender_female["j"] * gender_female +
+      beta_year_2["j"] * year_2 +
+      b_jump +
+      rnorm(n(), 0, sigma_eps["j"]),
+
+    row_z =
+      beta_cohort_pat["r"] * cohort_pat +
+      beta_age_z["r"] * age_z +
+      beta_tenure_z["r"] * tenure_z +
+      beta_race_black["r"] * race_black +
+      beta_race_white["r"] * race_white +
+      beta_rank_higher["r"] * rank_higher +
+      beta_rank_lower["r"] * rank_lower +
+      beta_division_patrol["r"] * division_patrol +
+      beta_division_jail["r"] * division_jail +
+      beta_gender_female["r"] * gender_female +
+      beta_year_2["r"] * year_2 +
+      b_row +
+      rnorm(n(), 0, sigma_eps["r"])
+  )
+  
+
+head(data_sim)
+
+```
+
+Now let's fit the model again to the new simulation
+
+```{r}
+
+
+fit_sim <- 
+  brm(
+    bf(agility_z ~ 1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | p |id)) + 
+    bf(jump_z ~  1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | p |id)) + 
+    bf(row_z ~  1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | p | id)) + 
+    set_rescor(FALSE),
+  prior = priors,
+  data = data_sim,
+  family = gaussian(),
+  chains = 2, cores = 2, warmup = 500, iter = 2000,
+  silent = 0,
+  file = here("models/fit-sim-2")
+)
+
+```
+
+```{r}
+fit_sim
+```
+
+Nice. The sampling worked fine this time. 
+
+
+
+
+```{r brms-print-2}
+fit_sim %>% tidy_draws() %>% summarise_draws() %>% head(n = 10)
+```
+
+Mathematically, what this is doing is allowing the random intercepts to correlate. 
+
+$$
+\mu_i =
+  \begin{pmatrix}
+    \alpha + x_{ij}^{\top} \beta_a + \delta_i^{(a)} + T_i  \beta_t^{(a)} + \epsilon_{ij}^{(a)}\\
+    \alpha + x_{ij}^{\top} \beta_j + \delta_i^{(j)} + T_i  \beta_t^{(j)}  + \epsilon_{ij}^{(j)}\\
+    \alpha + x_{ij}^{\top} \beta_r  + \delta_i^{(r)} + T_i  \beta_t^{(r)} + \epsilon_{ij}^{(r)}
+  \end{pmatrix}
+$$
+
+$\delta$ is the random intercept per each individual. These are allowed to covary:
+
+$$
+\mathbf{\delta}_i =
+\begin{pmatrix}
+\delta_i^{(a)} \\
+\delta_i^{(j)} \\
+\delta_i^{(r)}
+\end{pmatrix}
+\sim
+\mathcal{N}\left(
+\begin{pmatrix}
+0 \\
+0 \\
+0
+\end{pmatrix},
+\Sigma_{\delta}
+\right)
+$$
+
+
+
+#### Prior predictive check
+```{r prior-pred, message=FALSE, results=FALSE, warning=FALSE}
+# Fit the priors only
+
+fit_prior <- 
+  brm(
+    bf(agility_z ~ 1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | p |id)) + 
+    bf(jump_z ~  1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | p |id)) + 
+    bf(row_z ~  1 + cohort_pat + age_z + tenure_z + rank_higher + rank_lower + gender_female + division_jail + division_patrol + race_black + race_white + year_2 + (1 | p | id)) + 
+    set_rescor(FALSE),
+  prior = priors,
+  sample_prior = "only",
+  data = data_sim,
+  family = gaussian(),
+  chains = 2, cores = 2, warmup = 500, iter = 2000,
+  silent = 0,
+  file = here("models/fit-prior")
+)
+```
+
+
+
+Plot the prior predictions
+
+```{r pred-plot-p}
+set.seed(30144)
+pp_check(fit_prior, resp = "agilityz", ndraws = 100)
+pp_check(fit_prior, resp = "jumpz", ndraws = 100)
+pp_check(fit_prior, resp = "rowz", ndraws = 100)
+
+```
+
+The priors were fairly restrictive to begin with...and the prior predictive check looks okay. Rarely, there is a draw that is too extreme (e.g., tails around -15). But for the most part, the draws have support between -5 and +5. 
+
+
+
+### Posterior Predictive Check 
+As a model check, let's do a posterior predictive check. This answers the question: Using the observed covariates, does the posterior predictive distribution match the observed outcome distribution? It is an example of in-sample fit. 
+
+``` {r posterior-pred-check}
+set.seed(30144)
+pp_check(fit_sim, resp = "agilityz", ndraws = 100)
+pp_check(fit_sim, resp = "jumpz", ndraws = 100)
+pp_check(fit_sim, resp = "rowz", ndraws = 100)
+
+
+```
+
+
+### Fit to Data
+
+Let me prep the real data then fit the model.:
+
+
+#### Data Prep
+```{r}
+# Prepare the data for modeling
+
+# Standardize continuous variables
+data <-
+  data %>% 
+  mutate(mIAT_s_log = log(mIAT_s),
+         agility_z = as.numeric(scale(mIAT_s_log)),
+         jump_z = as.numeric(scale(SLJ_cm)),
+         row_z = as.numeric(scale(Row_m)),
+         age_z = as.numeric(scale(Age_yrs)),
+         tenure_z = as.numeric(scale(YOS))
+  )
+
+
+# Lower case to make consistent with simulation ---------------------------
+data <- data %>% rename(id = ID)
+
+## Create a cohort variable based on start year
+data <-
+  data %>% 
+  mutate(
+    start_year = 2023 + TestDate - YOS, # the TestDate is either 1 for 2024 or 2 for 2025. So add it to 2023 then substract years of service
+    cohort_pat = ifelse(start_year >= 2021, .5, -0.5),
+    year_two = ifelse(TestDate == 2, .5, -0.5))
+
+
+# Create dummy variables
+data <-
+  data %>%
+  haven::as_factor() %>% 
+  mutate(
+    gender_female = ifelse(Sex == 'Female', .5, -0.5),
+    division_patrol = ifelse(Division == "UPD, UPD-K9, Reserve, Traffic, SpecOps", .5, -0.5),
+    division_court = ifelse(Division == "Court, Civil, or Comm.", .5, -0.5),
+    division_sro = ifelse(Division == "SRO, SRO-K9", .5, -0.5),
+    division_jail = ifelse(Division == "Jail, Transport", .5, -0.5),
+    division_training = ifelse(Division == "Training", .5, -0.5),
+    division_cid = ifelse(Division == "CID, MCU", .5, -0.5),
+    division_narco = ifelse(Division == "Narcotics", .5, -0.5),
+    division_warrants = ifelse(Division == "Warrants", .5, -0.5),
+    rank_ds1 = ifelse(Rank == "DS1", .5, -0.5),
+    rank_ds2 = ifelse(Rank == "DS2", .5, -0.5),
+    rank_dfc = ifelse(Rank == "DFC", .5, -0.5),
+    rank_md = ifelse(Rank == "MD", .5, -0.5),
+    rank_cpl = ifelse(Rank == "Cpl", .5, -0.5),
+    rank_sgt = ifelse(Rank == "Sgt", .5, -0.5),
+    rank_lt = ifelse(Rank == "Lt", .5, -0.5),
+    rank_capt = ifelse(Rank == "Capt", .5, -0.5)
+    )
+  
+
+```
+
+
+#### Fit
+```{r}
+
+
+# Fit the model
+fit <- 
+  brm(
+    bf(agility_z ~ 
+         1 + 
+         cohort_pat + 
+         age_z + 
+         tenure_z + 
+         rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+         gender_female + 
+         division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco +
+         year_two + 
+         (1 | p | id)) + 
+      bf(jump_z ~  
+           1 + 
+           cohort_pat + 
+           age_z + 
+           tenure_z + 
+           rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+           gender_female + 
+           division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco +
+           year_two + 
+           (1 | p | id)) + 
+      bf(row_z ~  
+           1 + 
+           cohort_pat + 
+           age_z + 
+           tenure_z + 
+           rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+           gender_female + 
+           division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco +
+           year_two + 
+           (1 | p | id)) + 
+      set_rescor(FALSE),
+    prior = priors,
+    data = data,
+    family = gaussian(),
+    chains = 4, cores = 4, warmup = 2000, iter = 6000, 
+    #file = here("models/fit"),
+    control = list(adapt_delta = 0.999, max_treedepth = 15)
+  )
+
+```
+
+The sampling did really poorly (~700 of 16,000 divergent transitions). I increased adapt_delta to .999 and tree depth to 15, but still ~200 divergent transitions. The problem appears to be in the multivariate structure, but the regression coefficients have good ESS but not the Sigma, SD, or Cor parameters. 
+
+Let's remove the mixed model component to test that is where the issue lies.
+
+```{r new-priors}
+
+priors_no_mix <- 
+  c(
+    # Global intercepts
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "agilityz"),
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "jumpz"),
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "rowz"),
+    
+    # coefficients
+    prior(normal(0, 0.5), class = "b", resp = "agilityz"),
+    prior(normal(0, 0.5), class = "b", resp = "jumpz"),
+    prior(normal(0, 0.5), class = "b", resp = "rowz"),
+    
+    # standard deviation of the normal outcomes
+    prior(normal(0, 0.7), class = "sigma", resp = "agilityz"),
+    prior(normal(0, 0.7), class = "sigma", resp = "jumpz"),
+    prior(normal(0, 0.7), class = "sigma", resp = "rowz")
+)
+
+# Fit the model
+fit_no_mix <- 
+  brm(
+    bf(agility_z ~ 
+         1 + 
+         cohort_pat + 
+         age_z + 
+         tenure_z + 
+         rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+         gender_female + 
+         division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco + year_two)  + 
+      bf(jump_z ~  
+           1 + 
+           cohort_pat + 
+           age_z + 
+           tenure_z + 
+           rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+           gender_female + 
+           division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco +
+           year_two) + 
+      bf(row_z ~  
+           1 + 
+           cohort_pat + 
+           age_z + 
+           tenure_z + 
+           rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+           gender_female + 
+           division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco +
+           year_two) + 
+      set_rescor(FALSE),
+    prior = priors_no_mix,
+    data = data,
+    family = gaussian(),
+    chains = 4, cores = 4, warmup = 2000, iter = 6000
+  )
+
+
+```
+
+Great. There were no issues with that model. Let's add back in the random intercepts but remove the correlation between them.
+
+
+
+```{r new-priors}
+
+priors_rand_int <- c(
+  # Global intercepts
+  prior(student_t(3, 0, 1), class = "Intercept", resp = "agilityz"),
+  prior(student_t(3, 0, 1), class = "Intercept", resp = "jumpz"),
+  prior(student_t(3, 0, 1), class = "Intercept", resp = "rowz"),
+  
+  # coefficients
+  prior(normal(0, 0.5), class = "b", resp = "agilityz"),
+  prior(normal(0, 0.5), class = "b", resp = "jumpz"),
+  prior(normal(0, 0.5), class = "b", resp = "rowz"),
+  
+  # random intercepts
+  prior(normal(0, 0.5), class = "sd", group = "id", resp = "agilityz"),
+  prior(normal(0, 0.5), class = "sd", group = "id", resp = "jumpz"),
+  prior(normal(0, 0.5), class = "sd", group = "id", resp = "rowz"),
+  
+  # standard deviation of the normal outcomes
+  prior(normal(0, 0.7), class = "sigma", resp = "agilityz"),
+  prior(normal(0, 0.7), class = "sigma", resp = "jumpz"),
+  prior(normal(0, 0.7), class = "sigma", resp = "rowz")
+  
+)
+
+
+# Fit the model
+fit_rand_int <- 
+  brm(
+    bf(agility_z ~ 
+         1 + 
+         cohort_pat + 
+         age_z + 
+         tenure_z + 
+         rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+         gender_female + 
+         division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco + year_two + (1 | id))  + 
+      bf(jump_z ~  
+           1 + 
+           cohort_pat + 
+           age_z + 
+           tenure_z + 
+           rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+           gender_female + 
+           division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco +
+           year_two + (1 | id)) + 
+      bf(row_z ~  
+           1 + 
+           cohort_pat + 
+           age_z + 
+           tenure_z + 
+           rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+           gender_female + 
+           division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco +
+           year_two + (1 | id)) + 
+      set_rescor(FALSE),
+    prior = priors_rand_int,
+    data = data,
+    family = gaussian(),
+    chains = 4, cores = 4, warmup = 2000, iter = 6000
+  )
+
+
+```
+Wow. There were more divergent transition that time than with the covariance. This suggests the problem is that the random intercepts are weakly identified. The correlation between them was actually helping to identify. This could be because there are only 2 observations max per person...for some people only 1. 
+
+
+Okay, well, I forgot the center the binary variables. When I did, with the original model, the one that had ~700 divergent transitions, now only has 173 divergent transitions. That is still not good. But centering helps. 
+
+....
+
+That said, a way to proceed is to take the mean of the two observations, for indidivuals who have two observations. Then, estimate a model without random intercepts. This makes use of the information, helping to provide a more accurate measure. 
+
+
+The data requires a bit of wrangling to pull this off. We need the average, but also the covariates. And covariates could changes between Year 1 and Year 2 (namely, tenure and age, but division might also change). So we want to filter this by the first observation for each individual. 
+
+One way is to count how many observations per individual If they have 2 observations, then filter those by the first observation. Leave everyone who has 1 observation. 
+
+Let's do that, but first, take the mean for each id.
+
+```{r mean}
+data <-
+  data %>% 
+  group_by(id) %>% 
+  reframe(
+    agility_z_mean = mean(agility_z),
+    jump_z_mean = mean(jump_z),
+    row_z_mean = mean(row_z)
+  ) %>% 
+  right_join(data, by = join_by(id))
+
+
+```
+
+
+Now, count the number of observations and filter out the second observation for anyone who has one.
+
+```{r}
+data_mean <-
+  data %>% 
+  count(id, name = 'n_obs') %>% 
+  right_join(data, by = join_by(id)) %>% 
+  filter_out(n_obs == 2 & year_two == 1)
+
+```
+
+
+
+Now let's fit a model. We do not need the random intercepts. We probably do not need the 'year_two' variable either, but it may not hurt to keep it. We will calculate the residual correlation, however. 
+
+```{r}
+
+priors <- 
+  c(
+    # Instead of a prior on the residual correlation, we need one on the correlation between random intercepts
+    prior(lkj(2), class = "rescor"),
+  
+    # Global intercepts
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "agilityzmean"),
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "jumpzmean"),
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "rowzmean"),
+    
+    # coefficients
+    prior(normal(0, 0.5), class = "b", resp = "agilityzmean"),
+    prior(normal(0, 0.5), class = "b", resp = "jumpzmean"),
+    prior(normal(0, 0.5), class = "b", resp = "rowzmean"),
+  
+    # standard deviation of the normal outcomes
+    prior(normal(0, 0.7), class = "sigma", resp = "agilityzmean"),
+    prior(normal(0, 0.7), class = "sigma", resp = "jumpzmean"),
+    prior(normal(0, 0.7), class = "sigma", resp = "rowzmean")
+)
+
+
+# Fit the model
+fit <- 
+  brm(
+    bf(agility_z_mean ~ 
+         1 + 
+         cohort_pat + 
+         age_z + 
+         tenure_z + 
+         rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+         gender_female + 
+         division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco +
+         year_two) + 
+      bf(jump_z_mean ~  
+           1 + 
+           cohort_pat + 
+           age_z + 
+           tenure_z + 
+           rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+           gender_female + 
+           division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco +
+           year_two) + 
+      bf(row_z_mean ~  
+           1 + 
+           cohort_pat + 
+           age_z + 
+           tenure_z + 
+           rank_ds1 + rank_ds2 + rank_dfc + rank_md + rank_cpl + rank_sgt + rank_lt + 
+           gender_female + 
+           division_patrol + division_court + division_sro + division_jail + division_training + division_cid + division_narco +
+           year_two) + 
+      set_rescor(TRUE),
+    prior = priors,
+    data = data_mean,
+    family = gaussian(),
+    chains = 4, cores = 4, warmup = 2000, iter = 6000, 
+    file = here("models/fit-mean")
+  )
+prior_summary(fit) 
+```
+
+Even that didn't sample properly. It makes me wonder if the covariates are an issue. Let's simplify this model. 
+
+
+```{r}
+# Fit the model
+fit <- 
+  brm(
+    bf(agility_z_mean ~ 
+         1 + 
+         cohort_pat + 
+         age_z + 
+         gender_female + 
+         year_two) + 
+      bf(jump_z_mean ~  
+           1 + 
+           cohort_pat + 
+           age_z + 
+           gender_female + 
+           year_two) + 
+      bf(row_z_mean ~  
+           1 + 
+           cohort_pat + 
+           age_z + 
+           gender_female + 
+           year_two) + 
+      set_rescor(TRUE),
+    prior = priors,
+    data = data_mean,
+    family = gaussian(),
+    chains = 4, cores = 4, warmup = 2000, iter = 6000, 
+    file = here("models/fit-mean-simple")
+  )
+```
+
+Ok, that looks quite good. Basically, there were too many dummy-coded covariates. Let's try the original model again with the simplified covariate set.  
+
+
+```{r}
+priors <- 
+  c(
+    # Instead of a prior on the residual correlation, we need one on the correlation between random intercepts
+    prior(lkj(2), class = "cor", group = "id"),
+  
+    # Global intercepts
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "agilityz"),
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "jumpz"),
+    prior(student_t(3, 0, 1), class = "Intercept", resp = "rowz"),
+    
+    # coefficients
+    prior(normal(0, 0.5), class = "b", resp = "agilityz"),
+    prior(normal(0, 0.5), class = "b", resp = "jumpz"),
+    prior(normal(0, 0.5), class = "b", resp = "rowz"),
+  
+    # random intercepts
+    prior(normal(0, 0.5), class = "sd", group = "id", resp = "agilityz"),
+    prior(normal(0, 0.5), class = "sd", group = "id", resp = "jumpz"),
+    prior(normal(0, 0.5), class = "sd", group = "id", resp = "rowz"),
+    
+    # standard deviation of the normal outcomes
+    prior(normal(0, 0.7), class = "sigma", resp = "agilityz"),
+    prior(normal(0, 0.7), class = "sigma", resp = "jumpz"),
+    prior(normal(0, 0.7), class = "sigma", resp = "rowz")
+)
+
+
+# Fit the model
+fit <- 
+  brm(
+    bf(agility_z ~ 1 + cohort_pat + age_z + tenure_z + gender_female + year_two + (1 | p | id)) + 
+      bf(jump_z ~ 1 + cohort_pat + age_z + tenure_z + gender_female + year_two + (1 | p | id)) + 
+      bf(row_z ~ 1 + cohort_pat + age_z + tenure_z + gender_female + year_two + (1 | p | id)) + 
+      set_rescor(FALSE),
+    prior = priors,
+    data = data,
+    family = gaussian(),
+    chains = 4, cores = 4, warmup = 2000, iter = 6000, 
+    control = list(max_treedepth = 15),
+    file = here("models/fit-simple")
+  )
+```
+
+```{r}
+res <-
+  fit %>% tidy_draws() %>% summarize_draws() %>% 
+  filter(variable == "b_agilityz_cohort_pat" | variable == "b_jumpz_cohort_pat" |
+           variable == "b_rowz_cohort_pat")
+res %>% select(!c(median, mad)) %>% mutate(across(everything(), where(is.numeric), ~round(.x, 2)))
+```
+
+
+Ok, I think the problem was in the model's identification, not because of the hierarchical structure, but because of the covariate structure. Still, there were a lot of maximum tree depth hits, (1202) despite good ESS and R-hat and no divergent transitions. According to Stan's guide, this is an efficiency problem rather than a validity problem. I will nevertheless increase the tree size from 10 to 15. That did the trick. No more warnings.
+
+
+
+
+```{r}
+bayesplot::mcmc_trace(fit)
+
+```
+
+
+## Posterior Predictive Check
+
+The posterior predictive check suggests a good in-sample fit:
+
+```{r pp-checl}
+pp_check(fit, resp = "agilityz", ndraws = 100)
+pp_check(fit, resp = "jumpz", ndraws = 100)
+pp_check(fit, resp = "rowz", ndraws = 100)
+
+```
+
+The the Bayesian R-squared also suggests a good in-sample fit. 
+
+```{r r-squared}
+fit %>% bayes_R2()
+```
+
+
+... stopping point ...
+
+
+
+
+### Posterior Expected Means (epred)
+
+Our estimands concern differences in means, not the means themselves. 
+
+
+### Contrast in means
+Given these are binary variables, the coefficients are equal to the contrast in means. 
+
+```{r estimands-summary}
+# Fix names
+names(draws_estimands) <- str_replace_all(names(draws_estimands), replacements)
+
+draws_estimands %>% posterior::summarise_draws()
+```
+
+- H1: Depression, Anxiety, and Stress will be worse for caregivers who are veterans.
+
+We estimated the direct effect.
+
+```{r estimands-te-vg-das}
+draws_estimands %>% 
+  dplyr::select(starts_with("CDE_VG")) %>% 
+  pivot_longer(everything()) %>% 
+  ggplot(aes(value, fill = name)) + 
+  geom_density(alpha = .5)
+```
+
+- H2: Depression, Anxiety, and Stress will be worse for caregivers to veterans than caregivers to non-veterans.
+
+We estimated the total effect.
+
+```{r estimands-te-vr-das}
+draws_estimands %>% 
+  dplyr::select(starts_with("TE_VR") & !TE_VR_P) %>% 
+  pivot_longer(everything()) %>% 
+  ggplot(aes(value, fill = name)) + 
+  geom_density(alpha = .5)
+```
+
+- H3: Depression, Anxiety, and Stress will be worse for caregivers with probable PTSD.
+
+```{r estimands-te-p}
+draws_estimands %>% 
+  dplyr::select(starts_with("TE_P")) %>% 
+  pivot_longer(everything()) %>% 
+  ggplot(aes(value, fill = name)) + 
+  geom_density(alpha = .5)
+```
+
+- H4: Probable PTSD will be more prevalent in veteran caregivers.
+
+```{r estimands-te-vg-p}
+draws_estimands %>% 
+  dplyr::select(starts_with("DE_VG_P")) %>% 
+  pivot_longer(everything()) %>% 
+  ggplot(aes(value, fill = name)) + 
+  geom_density(alpha = .5)
+```
+
+- H5: Probable PTSD will be more prevalent in caregivers to veterans than caregivers to non-veterans.
+
+```{r estimands-te-vr-p}
+draws_estimands %>% 
+  dplyr::select(starts_with("TE_VR_P")) %>% 
+  pivot_longer(everything()) %>% 
+  ggplot(aes(value, fill = name)) + 
+  geom_density(alpha = .5)
+```
+
+
+## Real Data Model
+
+Having confirmed that the model will run with simulated data, it's now time to fit the model to real data. 
+
+I've set up the do.R file and indidivual scripts that copy over the code blocks above, changing the simulated data to real data. Run the do.R file, which also includes a basic simulated data test.:
+
+```{r do-file, message=FALSE, warning=FALSE, results='hide'}
+# remove all objects from the scripts above:
+rm(list = ls(all.names = TRUE))
+
+# Then run the do file to replicate the production-grade analysis:
+source(here("do.R"))
+```
+
+After fitting to the real data, we see some limitations of our current model. The posterior predictive check suggests the model predicts outcomes that apparent more normally distributed than the observed data. The centers of the observed and predicted distributions are similar, but the shape is not indicative of a perfect in-sample fit.
+
+```{r plot-posterior-pred-checks}
+plot_posterior_pred %>% plot()
+
+```
+
+This could indicate zero-inflation. Let's look at a histogram of the observed data.:
+
+```{r histogram-outcomes}
+data %>% 
+  select(dass_depression, dass_anxiety, dass_stress) %>% 
+  pivot_longer(everything()) %>% 
+  ggplot(aes(value)) + 
+  geom_histogram(bins = 50) +
+  facet_grid(vars(name))
+```
+
+Yes, the zeros and almost zeros are contributing to the descrepancy between predicted outcomes and observed. Addressing this is not simple in the multivariate approach. But not impossible.
+
+Now, another thing we could do is a posterior predictive check on the estimands of interest. That is, if we care about differences between veterans and non-veteran caregivers, then we compare the observed to the predicted (i.e, the sample of plausible data implied by the model).
+
+Let's print some preliminary results for the abstract. We may refine the model later.
+
+- H1: Depression, Anxiety, and Stress will be worse for caregivers who are veterans. (CDE_VG_P0_D, CDE_VG_P0_A, CDE_VG_P0_S)
+-- Depression: mean = 0.29, 95% CI = 0.05 - 0.53
+-- Anxiety: mean = 0.35, 95% CI = 0.12 - 0.59
+-- Stress: mean = 0.28, 95% CI = 0.04	- 0.51
+
+- H2: Depression, Anxiety, and Stress will be worse for caregivers to veterans than caregivers to non-veterans. (TE_VR_D, TE_VR_A, TE_VR_S)
+-- Depression: mean = 0.13, 95% CI = -0.17 - 0.44
+-- Anxiety: mean = 0.15, 95% CI = -0.14 - 0.45
+-- Stress: mean = 0.04, 95% CI = -0.26	- 0.33
+
+- H3: Depression, Anxiety, and Stress will be worse for caregivers with probable PTSD. (TE_P_D, TE_P_A, TE_P_S)
+-- Depression: mean = 0.65, 95% CI = 0.42 — 0.87
+-- Anxiety: mean = 0.55, 95% CI = 0.32 — 0.77
+-- Stress: mean = 0.58, 95% CI = 0.36	— 0.79
+
+- H4: Probable PTSD will be more prevalent in veteran caregivers. (DE_VG_P)
+mean = 0.72, 95% CI = 0.08 — 1.37
+
+- H5: Probable PTSD will be more prevalent in caregivers to veterans than caregivers to non-veterans. (TE_VR_P)
+mean = 0.93,	95% CI = 0.15 — 1.71	
+
+```{r summarize-posterior}
+draws_estimands %>% posterior::summarise_draws(~mean(.x), ~quantile(.x, probs = c(0.025, 0.975))) %>% 
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+```
+
+
+## Abstract
+
+We estimated the difference in depression, anxiety, and stress between caregivers based on their personal veteran status, the veteran status of their care recipient, and PTSD status. We modeled these responses, measured with the DASS-21, using a Bayesian multivariate multiple regression. Preliminary results suggest that depression, anxiety, and stress are worse for caregivers who veterans themselves (Direct Effect on Depression: posterior mean = 0.29, 95% CI = 0.05 - 0.53; Anxiety: mean = 0.35, 95% CI = 0.12 - 0.59; Stress: mean = 0.28, 95% CI = 0.04	- 0.51). However, these concerns are less likely to be influenced by veteran status of the recipient (Total Effect on Depression: posterior mean = 0.13, 95% CI = -0.17 - 0.44; Anxiety: mean = 0.15, 95% CI = -0.14 - 0.45; Stress: mean = 0.04, 95% CI = -0.26	- 0.33). These concerns were reliably worse for caregivers with PTSD (Total Effect on Depression: mean = 0.65, 95% CI = 0.42 — 0.87; Anxiety: mean = 0.55, 95% CI = 0.32 — 0.77; Stress: mean = 0.58, 95% CI = 0.36	— 0.79), which was more likely for caregivers who were veterans (Direct Effect: posterior mean = 0.72, 95% CI = 0.08 — 1.37) and caring for veterans (Total effect: posterior mean = 0.93,	95% CI = 0.15 — 1.71). 
+
+
+## Write Up
+
+### Directed Acyclical Graph
+To aid in causal identification and covariate selection, we used directed acyclic graphs (DAGs). It is not our argument that the data support a causal interpretation. Indeed, cross-sectional data rarely support a causal interpretation. Rather, we want to make it clear what assumptions would need to be true in order to interpret the results causally. 
+
+### Model 
+We estimated the difference in depression, anxiety, and stress between caregivers based on their personal veteran status and the veteran status of their care recipient. We modeled these responses, measured with the DASS-21, using a Bayesian multivariate multiple regression. Our model, specified mathematically below, predicts a multivariate response vector of depression, anxiety, and stress as a function of veteran status of the care recipient and veteran status of the caregiver. This entails modeling the covariance matrix between the residuals of these responses (Bloome & Schrage, 2021). The covariance matrix statistically models the assumption that unique factors of individuals partially explain residual variance in depression, anxiety, and stress even after accounting for veteran status of caregiver and recipient. To control for confounding from factors related to demographics, we stratified by race and gender as indicated by the causal model. The complete mathematical model with priors is specified below. We estimated the posterior distribution using Hamiltonian Monte Carlo implemented in Stan version X. We validated the model using simulated data and assess convergence by inspecting effective sample size, trace plots, and r-hat. The analysis was implemented in R version as well as Stan, with all model code available at [Link].
+
+### Mathematical specification
+
+### Priors
+Priors were chosen to be weakly informative (Gelman et al., 2008). To aid in prior specification, we scaled the outcome data and centered the binary predictors. We tested the priors using prior predictive simulations to ensure that pre-data predictions span the range of plausible outcomes. This resulted in more restrictive priors than our original specification.
+
+### Results
+
+
+### References
+
+Gelman, A., Jakulin, A., Pittau, M. G., & Su, Y.-S. (2008). A weakly informative default prior distribution for logistic and other regression models. The Annals of Applied Statistics, 2(4). https://doi.org/10.1214/08-AOAS191
+
+
+
+# Mathematical Model
+
+Three independent outcomes $k$ for individual $i$
+
+$$
+\mathbf{y}_i
+=
+\begin{pmatrix}
+y_{i1} \\
+y_{i2} \\
+y_{i3}
+\end{pmatrix}
+=
+\begin{pmatrix}
+\text{agility}_{z,i} \\
+\text{jump}_{z,i} \\
+\text{row}_{z,i}
+\end{pmatrix},
+\qquad i = 1, \dots, N
+$$
+
+Where the respective outcome for each individual, $y_{ik}$, is approximated as a normal distribution with two parameters, the mean ($\mu$) and varinace ($\sigma$).
+
+$$
+y_{ik} \sim \mathcal{N}(\mu_{ik}, \sigma_k^2),
+\qquad k = 1,2,3
+$$
+
+The mean is a linear function of the predictor variables $x_i^{\top}$ weighted by the coefficient for each outcome $\beta^{(k)}$ plus a random intercept for each individual $u_{j[i]}^{(k)}$.
+
+$$
+\mu_{ik} = \mathbf{x}_i^\top \boldsymbol{\beta}^{(k)} + u^{(k)}_{j[i]}
+$$
+
+With the random intercepts for each individual allowed to correlate between outcomes, modelled as a normal distribition with mean of 0 and standard deviation represented by a variance-covariance matrix $\Sigma_u$.
+
+
+$$
+\mathbf{u}_j
+=
+\begin{pmatrix}
+u_j^{(1)} \\
+u_j^{(2)} \\
+u_j^{(3)}
+\end{pmatrix}
+\sim
+\mathcal{N}_3(\mathbf{0}, \Sigma_u),
+\qquad j = 1, \dots, J
+$$
+
+
+
+$$
+\Sigma_u
+=
+\begin{pmatrix}
+\tau_1^2 & \rho_{12}\tau_1\tau_2 & \rho_{13}\tau_1\tau_3 \\
+\rho_{12}\tau_1\tau_2 & \tau_2^2 & \rho_{23}\tau_2\tau_3 \\
+\rho_{13}\tau_1\tau_3 & \rho_{23}\tau_2\tau_3 & \tau_3^2
+\end{pmatrix}
+$$
+
+Priors are set to:
+
+
+$$
+\begin{align}
+  & \beta \sim \text{Normal}(0, 0.5) \\
+  & \alpha \sim \text{Normal}(0, 0.5) \\ 
+  & \sigma \sim \text{half-Student-t}(3, 0, 1) \\ 
+  & \Sigma \sim \text{LJKcorr}(2)
+\end{align}
+$$
+
+
